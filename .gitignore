@@ -1,0 +1,14 @@
+.env*
+*.sqlite*
+*.db
+*.pem
+*.key
+*.secret
+*.log
+*.jsonl
+__pycache__/
+dist/
+node_modules/
+data/
+private/
+.taste-skill/

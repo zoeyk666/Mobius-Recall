@@ -33,8 +33,8 @@ export async function reviewImages(request, turn, {readAllowed, thumbnail, choos
 }
 
 // Call every 15 seconds in the existing host worker. Every agent may poll.
-export async function heartbeatOnce(request,agent_id,decide,deliver) {
-  const {beat}=await request('heartbeat/claim',{agent_id});
+export async function heartbeatOnce(request,agent_id,decide,deliver,openai) {
+  const {beat}=await request('heartbeat/claim',{agent_id,openai});
   if (!beat) return null;
   const finish=status=>request('heartbeat/result',{id:beat.id,agent_id,status});
   let text;

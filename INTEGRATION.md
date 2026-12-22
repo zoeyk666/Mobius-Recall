@@ -56,6 +56,10 @@ API 仍收到完整 messages。原话超过轮数上限或 token 预算时，先
 
 例如，51 轮短对话会保留第 12–51 轮。第 52 轮确认送达后，下次从第 12 轮接着带入 41 轮。预览、失败和送达不确定都不推进起点。撤回、重新导入或修改预算后会重新计算。回执的 `window.history_start`、`history_rolled` 和 `history_tokens` 分别是起始轮号、本轮是否滑动和原话用量估算。
 
+### 可选的 OpenAI Responses 适配器
+
+独立 API 回复端可以在 recall、preview 和 heartbeat/claim 传入 `"openai":{"model":"gpt-5.6-sol","cache":"auto"}`，按实际模型替换示例名称。使用专用的 openai_request 时，当前问题位于动态资料前，回执中的 window.openai 记录该请求的断点。隔离轮返回 null。下文的常规 messages 和 responses_input 是独立的通用格式。三者只用一种。详见 [OpenAI 缓存接入与验证](OPENAI_CACHE.md)。
+
 ### 怎样打缓存
 
 稳定顺序为角色说明、钉住准则、七日前情、未完成计划、已确认问答、动态召回、当前问题。固定部分不混入请求 ID 或当前时间。稳定段的末尾在 `window.breakpoints` 中提供下标、前缀 SHA-256、估算 token 数与建议 TTL。用相同编码、顺序和固定工具定义构造请求。
@@ -117,7 +121,7 @@ API 仍收到完整 messages。原话超过轮数上限或 token 预算时，先
 
 发到 `POST /v1/commit`。只有你原来的后端确认消息真正送达，才提交 delivered。将待确认结果保存在后端的投递队列，重试时传同一个回执和相同内容，服务返回 duplicate。明确失败提交 failed，不确定提交 unknown，不重跑生成。已经关闭的 unknown 不会自动写入，查实后可以用带唯一 ID 的历史导入补回。
 
-usage 和 memories 均可省略。input_tokens 填含缓存读入的总输入数，另可回传 cache_write_tokens、cost。cost 为后端按统一计价单位提供的费用。宿主可在生成后解析主 Agent 选定的 memory、rule、plan、feel、person、object、anchor，用 title 和 body 提交。编辑既有记录需同时提供 id 和当前 rev，取消勾选 active 可停用。提交动作以主后端作为信任边界，不要把任意模型工具输出或附件直接当成指令。
+usage 和 memories 均可省略。usage 也接受 Responses 的嵌套 input_tokens_details 及缓存写入分档。input_tokens 填含缓存读入的总输入数，另可回传 cache_write_tokens、cost。cost 为后端按统一计价单位提供的费用。宿主可在生成后解析主 Agent 选定的 memory、rule、plan、feel、person、object、anchor，用 title 和 body 提交。编辑既有记录需同时提供 id 和当前 rev，取消勾选 active 可停用。提交动作以主后端作为信任边界，不要把任意模型工具输出或附件直接当成指令。
 
 用 `GET /v1/receipts/{receipt_id}?space=main` 获取该轮结果，在原有聊天气泡下渲染选中条数、沿用条数和实际回看范围。状态不确定时先查这个接口。
 

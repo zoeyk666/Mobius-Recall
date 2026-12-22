@@ -75,6 +75,8 @@ evidence = review_images(memory, turn, read_allowed, choose, inspect,
 
 ## 2　心跳
 
+使用独立 API 回复端时，领取请求可以携带与聊天一致的 openai 配置，直接使用 beat.openai_request。详见 [聊天与心跳共用缓存前缀](OPENAI_CACHE.md)。
+
 在没有新消息时，主 Agent 可以回顾最近的对话、看看约定，再决定是否留言。它可以安静结束这一轮。
 
 - 新开启的空间默认使用自动模式（`auto`）。同时开启八维后，从启用时起按当前状态安排下一次检查。每次检查和收到本次心跳的互动反馈后，重新计算下一段间隔。期间的普通对话和计划变动会在下次检查时计入。

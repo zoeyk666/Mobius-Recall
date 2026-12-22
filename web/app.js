@@ -189,7 +189,11 @@ ${esc(JSON.stringify({space,receipt_id:'取自第一步',id:'取自 sources',bef
 ${esc(JSON.stringify({space,receipt_id:'取自第一步',status:'delivered',answer:'最终送达的答复'},null,2))}</pre>
  <p>未送达用 failed，回执不确定用 unknown。只有 delivered 会追加共同对话。查看回执使用 GET /v1/receipts/{id}?space=${esc(space)}。</p>
  <h3>04　按需接入扩展</h3><p>先到「可选模块」开启对应功能。图片需要自己的附件读取接口，心跳需要后端领取任务，八维会随普通召回自动带入。详见包内 EXTENSIONS.md 和 examples/extensions.py、extensions.mjs。</p>
- ${jump('extensions','查看可选模块')}</section>`
+ ${jump('extensions','查看可选模块')}
+ <h3>05　OpenAI Responses 缓存</h3>
+ <p>独立 API 端可在 recall 和 heartbeat/claim 加入下方配置，由后端使用 openai_request。仅本轮模式不会生成该请求体。通用 messages 仍然可用，二者只发一份。</p>
+ <pre>{ "openai": { "model": "gpt-5.6-sol", "cache": "auto" } }</pre>
+ <p>请换成你的实际模型。回执中可查看断点、前缀估算、缓存读写与分档用量。接入步骤见包内 OPENAI_CACHE.md。</p></section>`
 }
 function draw(){main.innerHTML=({overview,notes,weekly,turns,receipts,agents:manage,extensions,guide})[page]();document.title=title[page]+' · Möbius'}
 
@@ -230,6 +234,8 @@ async function source(id){
 }
 async function showReceipt(id){
  const r=await api('receipts/'+id),u=r.usage_main||{},w=r.window||{};
+ const cache=w.openai||w;
+ const areas={persona:'角色',pins:'钉住准则',previous_question:'上一问',question:'当前提问',history:'原话',plans:'计划',week:'七日前情'};
  const row=(k,v)=>`<div class="line"><span>${k}</span><b>${esc(v)}</b></div>`;
  const records=items=>items.map(i=>`<button class="entry compact" ${i.available?`data-action="${i.id.startsWith('t')||i.source?'source':'note'}" data-id="${esc(i.source||i.id.replace(/^t/,''))}"`:'disabled'}>
  <span>${esc(i.title)}${i.reused?' · 沿用':''}${i.seqs?.length?' · 原文 #'+i.seqs.join('、#'):''}</span>${icon('right',15)}</button>`).join('');
@@ -237,7 +243,11 @@ async function showReceipt(id){
  ${row('回复端',agentName(r.agent_id))}${row('状态',statuses[r.status])}${row('召回路径',r.route||'—')}${row('上下文',modes[w.action]||'—')}
  ${row('本次补入',num(w.history_pairs)+' 轮原话 · '+num(w.week_items)+' 条前情')}
  ${w.history_tokens!=null?row('原话窗口',num(w.history_tokens)+' tokens'+(w.history_rolled?' · 已批量滑动':'')):''}
- ${row('输入 / 命中缓存 / 输出',[u.input_tokens,u.cached_tokens,u.output_tokens].map(num).join(' / '))}
+ ${row('输入 / 输出',[u.input_tokens,u.output_tokens].map(num).join(' / '))}
+ ${u.cached_tokens!=null?row('缓存读取',num(u.cached_tokens)):''}
+ ${u.cache_write_tokens!=null?row('缓存写入',num(u.cache_write_tokens)):''}
+ ${u.ttl_30m_tokens!=null?row('缓存写入 · 30 分钟',num(u.ttl_30m_tokens)):''}
+ ${u.ttl_12h_tokens!=null?row('缓存写入 · 12 小时',num(u.ttl_12h_tokens)):''}
  ${row('已报告费用',u.cost??'—')}${row('选择器输入用量',num(r.usage?.input_tokens))}
  <h3>选入记忆 · ${r.selected?.length||0}</h3>${records(r.selected||[])||'<p>没有选入记忆。</p>'}
  <h3>主动回看 · ${r.opened?.length||0}</h3>${records(r.opened||[])||'<p>本轮未回看。</p>'}
@@ -246,7 +256,7 @@ async function showReceipt(id){
     return row('图 '+(i+1)+' · 原文 #'+it.seq+' · '+when(it.stamp),seen.some(v=>v.variant==='original')?'已打开原图':seen.length?'已看缩略图':'仅候选')
  }).join('')}`:''}
  <details><summary>候选池 · ${r.candidates?.length||0}</summary>${records(r.candidates||[])}</details>
- <details><summary>缓存断点 · ${w.breakpoints?.length||0}</summary>${(w.breakpoints||[]).map(m=>row(m.block,m.ttl+' · '+m.hash.slice(0,12))).join('')}<p>稳定前缀估计 ${num(w.stable_prefix_tokens)} tokens。实际命中以调用后端回传的用量为准。</p></details>
+ <details><summary>${w.openai?'OpenAI · ':''}缓存断点 · ${cache.breakpoints?.length||0}</summary>${(cache.breakpoints||[]).map(m=>row(areas[m.block]||esc(m.block),m.ttl+' · '+m.hash.slice(0,12))).join('')}<p>${cache.mode==='implicit'?'当前使用隐式缓存。':'稳定前缀估计 '+num(cache.stable_prefix_tokens)+' tokens。'}实际命中以调用后端回传的用量为准。</p></details>
  <small>${esc(id)}</small>`)
 }
 function hideMenu(){document.body.classList.remove('open');$('#veil').hidden=true}

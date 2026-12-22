@@ -44,13 +44,16 @@ def render(blocks,history,history_marks=()):
         explicit[removed['index']]['content'][0].pop('prompt_cache_breakpoint')
     return messages,explicit,markers,offset
 
-def compile_turn(agent,q,rows,cards,summary,chosen,prior,session,after,policy,today,extra=None):
+def pinned(cards):
+    return [m['body'] for m in cards if m['kind']=='rule' or m['pinned']]
+
+def compile_turn(agent,q,rows,cards,summary,chosen,prior,session,after,policy,today,extra=None,*,adapter=None):
     """prior is written only by commit. The caller owns/restores its actual CLI session."""
     limit=agent['high'];low=agent['low'];persistent=agent['mode']=='persistent'
     cold=prior is None or not persistent or not session or prior['session']!=session or after!=prior['receipt']
     using=bool(not cold and prior['version']==agent['rev'] and prior['used']<limit and policy!='off')
     refs=[{'出处编号':m['id'],'标题':m['title'],'类别':m['kind'],'第一人称回忆':m['body']} for m in chosen]
-    pins=[m['body'] for m in cards if m['kind']=='rule' or m['pinned']]
+    pins=pinned(cards)
     pin_hash=dedup.version(pins)
     plans=[dict(id=m['id'],title=m['title'],body=m['body']+((' · 截止 '+m['due']) if m.get('due') else '')) for m in cards if m['kind']=='plan' and not m['pinned']]
     plan_hash=dedup.fingerprint(plans)
@@ -86,7 +89,7 @@ def compile_turn(agent,q,rows,cards,summary,chosen,prior,session,after,policy,to
         reused.extend('记忆/'+i for i in exact)
         blocks=[]
         if not warm:
-            blocks.append(('persona',(agent['persona']+'\n'+PREAMBLE).strip(),window.LONG))
+            blocks.append(('persona',(agent['persona']+'\n'+PREAMBLE).strip(),window.LONG if policy!='off' else None))
             if pins:blocks.append(('pins',wire({'钉住准则':pins}),window.LONG))
         elif pin_hash!=prior['pins']:
             dedup.delta(info,pins,prior['pins'],pin_hash)
@@ -121,6 +124,12 @@ def compile_turn(agent,q,rows,cards,summary,chosen,prior,session,after,policy,to
             state['api']={'end':tail[-1]['seq'] if tail else None}
             stats.update(history_start=edge,history_rolled=rolling or changed,
                          history_tokens=sum(window.pair_tokens(r['question'],r['answer']) for r in tail))
+            if adapter is not None:
+                layout=adapter.chat(pins,blocks,tail,q,info,prior if resume else None)
+                stats['openai']=layout
+                state['openai_marks']=layout['breakpoints']
+                # Check the budget of the actual request as well as the generic view.
+                stats['estimated_input']=max(stats['estimated_input'],layout['estimated_input'])
         return messages,explicit,stats,state
     if using:
         tail=[r for r in rows if r['seq']>prior['seq']]

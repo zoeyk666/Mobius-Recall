@@ -29,20 +29,24 @@ class Mobius:
             return result
         finally:conn.close()
 
-def handle(memory,request_id,agent_id,query,generate,deliver,session_id=None,after_receipt_id=None,*,images=None,drive_feedback=None,review=None):
+def handle(memory,request_id,agent_id,query,generate,deliver,session_id=None,after_receipt_id=None,*,images=None,drive_feedback=None,review=None,openai=None):
     """Call with the existing backend's own generate() and deliver() callbacks.
 
     generate(messages, action, open_source) returns answer, usage, records.
+    With openai={...}, generate receives the Responses body instead of messages.
+    Isolated turns pass None. Handle them locally or decline generation.
     deliver(request_id, answer) returns delivered, failed or unknown.
     The caller must retain the completed commit payload for transport retries.
     """
     turn=memory.call('recall',request_id=request_id,agent_id=agent_id,query=query,
-                     session_id=session_id,after_receipt_id=after_receipt_id,vision=review is not None)
+                     session_id=session_id,after_receipt_id=after_receipt_id,vision=review is not None,
+                     **({'openai':openai} if openai is not None else {}))
     token=turn['receipt_id']
     def open_source(**request):
         return memory.call('readback',receipt_id=token,**request)
     try:
-        args=(turn['messages'],turn['window']['action'],open_source)
+        payload=turn['openai_request'] if openai is not None else turn['messages']
+        args=(payload,turn['window']['action'],open_source)
         answer,usage,records=generate(*args,review(turn)) if review else generate(*args)
     except Exception:
         memory.call('commit',receipt_id=token,status='failed')

@@ -54,9 +54,10 @@ def review_images(memory,turn,read_allowed,choose,inspect,render=thumbnail):
     return result
 
 
-def heartbeat_once(memory,agent_id,decide,deliver):
+def heartbeat_once(memory,agent_id,decide,deliver,*,openai=None):
     """Run from the existing worker. Never retry model generation after a timeout."""
-    beat=memory.call('heartbeat/claim',agent_id=agent_id)['beat']
+    beat=memory.call('heartbeat/claim',agent_id=agent_id,
+                     **({'openai':openai} if openai is not None else {}))['beat']
     if not beat:return None
     def finish(status,**data):
         return memory.call('heartbeat/result',id=beat['id'],agent_id=agent_id,status=status,**data)

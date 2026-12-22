@@ -5,7 +5,7 @@ from pathlib import Path
 import json, os, re, sqlite3
 from uuid import uuid4
 
-from . import compiler, recall, weekly, window
+from . import compiler, openai_responses, recall, weekly, window
 from .privacy import local_only
 from .recall import wire,digest,OFF
 
@@ -67,14 +67,9 @@ def many(db,sql,*args):return [dict(r) for r in db.execute(sql,args)]
 def uid():return uuid4().hex
 
 def metric(usage):
-    require(isinstance(usage,dict),'usage 需要对象')
-    result={k:number(usage[k]) for k in ['input_tokens','output_tokens','cached_tokens','cache_write_tokens'] if k in usage}
-    if 'cached_tokens' in result:require('input_tokens' in result and result['cached_tokens']<=result['input_tokens'],'缓存读入必须包含在输入总数中')
-    if 'cost' in usage:
-        v=usage['cost']
-        require(type(v) in (int,float) and 0<=v<1e8,'费用无效')
-        result['cost']=v
-    return result
+    from .response_usage import normalize
+    try:return normalize(usage)
+    except ValueError as error:raise Problem(400,str(error)) from None
 
 class Engine:
     def __init__(self,path,selector=None,*,clock=None):
@@ -224,6 +219,7 @@ class Engine:
         with self.db(True) as db:
             revision=one(db,'SELECT revision FROM spaces WHERE id=?',s)['revision']
             agent=one(db,'SELECT * FROM agents WHERE space=? AND id=?',s,a)
+            adapter=openai_responses.configure(req,s,agent)
             if not preview:
                 self._expire(db,s)
                 prior_request=db.execute('SELECT id,status FROM receipts WHERE space=? AND request_id=?',(s,request_id)).fetchone()
@@ -243,7 +239,7 @@ class Engine:
             with self.db() as db:
                 selected,report=self.selector.select(db,s,q,docs,rows[-6:],policy)
                 extra,images=self.ext.prepare(db,s,a,req,selected,preview) if policy!='off' else ({},[])
-            msgs,explicit,stats,state=compiler.compile_turn(agent,q,rows,notes,summary,selected,prior,session,after,policy,today(),extra)
+            msgs,explicit,stats,state=compiler.compile_turn(agent,q,rows,notes,summary,selected,prior,session,after,policy,today(),extra,adapter=adapter)
             if policy!='off':
                 if flags['images']:report.update(images_enabled=True,images=images,image_reads=[])
                 if flags['drives']:report['drives_enabled']=True
@@ -258,6 +254,7 @@ class Engine:
                     require(changed==1,'回执已过期',409)
             return {'receipt_id':None if preview else ticket,'space':s,'agent_id':a,'policy':policy,
                     'messages':msgs,'responses_input':explicit,'window':stats,
+                    **({'openai_request':adapter.body} if adapter is not None else {}),
                     **({'images':images} if flags['images'] and policy!='off' else {}),
                     'sources':[dict(r,title=lookup[r['id']]['title']) for r in refs],
                     'retrieval':{**{k:report[k] for k in ('route','usage','degraded','ms')},

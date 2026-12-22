@@ -9,7 +9,7 @@ from uuid import uuid4
 from mobius.engine import Engine,Problem,ZONE
 from mobius.httpd import Server
 from mobius.recall import Recall
-from mobius import pictures
+from mobius import drives,pictures
 from examples.backend import Mobius,MobiusError
 from examples.extensions import heartbeat_once,review_images
 
@@ -53,6 +53,15 @@ class Modules(unittest.TestCase):
         self.configure(images=True)
         self.close(self.ask(),images=[IMAGE],memories=[dict(title='白灯塔',body='青屿海边的白灯塔')])
         return self.ask('kiro',vision=True)
+
+    def check_picture(self,r,item,original=True):
+        args=dict(receipt_id=r['receipt_id'],id=item['id'],variant='preview')
+        asset=pictures.access(self.engine,'blue',args)['asset']
+        pictures.access(self.engine,'blue',dict(**args,confirmed_sha256=SHA))
+        if original:
+            args.update(variant='original')
+            pictures.access(self.engine,'blue',dict(**args,confirmed_sha256=SHA))
+        return asset
 
     def test_defaults_and_isolation(self):
         self.assertFalse(any(self.info()['enabled'].values()))
@@ -121,6 +130,169 @@ class Modules(unittest.TestCase):
         row.update(images=[IMAGE])
         self.engine.import_history('blue',dict(turns=[row]))
         self.assertEqual(self.ask('kiro',vision=True)['images'][0]['seq'],1)
+
+    def test_image_followup_group_and_fresh_confirmation(self):
+        self.configure(images=True)
+        group=[dict(IMAGE,asset='frame_'+str(i)) for i in range(1,4)]
+        self.close(self.ask(query='我拍了三张'),images=group)
+        for q,n in [('第二张呢？',2),('放大看看',2),('背景是什么颜色？',2),
+                    ('下一张呢？',3),('第1张呢',1),('最后一张',3)]:
+            self.restart()
+            r=self.ask('kiro',query=q,vision=True)
+            item,=r['images']
+            self.assertEqual(item['seq'],1)
+            self.assertNotIn('frame_',json.dumps(r))
+            self.assertEqual(self.engine.receipt('blue',r['receipt_id'])['image_reads'],[])
+            args=dict(receipt_id=r['receipt_id'],id=item['id'],variant='original')
+            self.assertRaises(Problem,pictures.access,self.engine,'blue',args)
+            self.assertEqual(self.check_picture(r,item),'frame_'+str(n))
+            self.close(r)
+        self.assertEqual(self.ask(query='第九张呢',vision=True)['images'],[])
+
+    def test_named_picture_starts_fresh_search(self):
+        self.configure(images=True)
+        self.close(self.ask(query='白灯塔'),images=[IMAGE])
+        self.close(self.ask(query='新画册'),images=[dict(IMAGE,asset='forest',caption='深林')])
+        for q in ['那张在海边拍的旧照片呢','再看看去年的照片','放大招怎么打']:
+            self.assertFalse(pictures.followup(q))
+        r=self.ask(query='那张在海边拍的旧照片呢',vision=True)
+        self.assertEqual(r['images'][0]['seq'],1)
+
+    def test_image_focus_follows_checked_original_only(self):
+        self.configure(images=True)
+        self.close(self.ask(),images=[IMAGE,dict(IMAGE,asset='blue_002')])
+        r=self.ask(vision=True)
+        a,b=r['images']
+        self.check_picture(r,a,original=False)
+        self.check_picture(r,b)
+        self.close(r)
+        detail=self.ask(query='右上角写了什么？',vision=True)
+        self.assertEqual(detail['images'],[b])
+        self.check_picture(detail,b,original=False)
+        self.close(detail)
+        other=self.ask(query='另一张呢？',vision=True)
+        self.assertEqual(other['images'],[a])
+        self.close(other) # Candidates alone are not confirmed reads.
+        self.assertFalse(self.ask(query='那张呢？',vision=True)['images'])
+
+    def test_image_followup_boundaries(self):
+        self.configure(images=True)
+        for status,q in [('failed','闲聊'),('unknown','闲聊'),('delivered','只聊本段'),
+                         ('delivered','仅本地可见'),('delivered','聊点别的')]:
+            self.close(self.ask(),images=[IMAGE])
+            self.close(self.ask(query=q,vision=False),status=status)
+            follow=self.ask(query='那张照片呢？',vision=True)
+            self.assertEqual(follow['images'],[])
+            self.close(follow)
+        self.close(self.ask(),images=[IMAGE])
+        self.configure(images=False)
+        self.configure(images=True)
+        r=self.ask(query='那张呢？',vision=True)
+        self.assertFalse(r['images'])
+        self.close(r,images=[IMAGE])
+        self.ext.configure('green',dict(rev=0,enabled={'images':True}))
+        other=self.engine.recall('green',dict(request_id='one',agent_id='api',query='那张呢？',vision=True))
+        self.assertFalse(other['images'])
+        self.assertFalse(self.ask('codex',query='那张呢？',vision=True)['images'])
+
+    def test_image_followup_withdraw_and_replace(self):
+        for revoke in ('source','followup','relink'):
+            r=self.picture()
+            item=r['images'][0]
+            self.check_picture(r,item)
+            seq=self.close(r)['seq']
+            if revoke=='relink':
+                pictures.replace(self.engine,'blue',dict(seq=item['seq'],images=[IMAGE]))
+            else:self.engine.withdraw('blue',item['seq'] if revoke=='source' else seq)
+            follow=self.ask(query='刚才那张呢？',vision=True)
+            self.assertFalse(follow['images'])
+            self.close(follow)
+
+    def test_followup_source_withdrawn_mid_read(self):
+        r=self.picture()
+        self.check_picture(r,r['images'][0])
+        seq=self.close(r)['seq']
+        follow=self.ask(query='再仔细看看',vision=True)
+        item,=follow['images']
+        self.check_picture(follow,item,original=False)
+        self.engine.withdraw('blue',seq)
+        args=dict(receipt_id=follow['receipt_id'],id=item['id'],variant='original')
+        self.assertRaises(Problem,pictures.access,self.engine,'blue',args)
+        self.close(follow)
+        self.assertFalse(self.ask(query='那张呢？',vision=True)['images'])
+
+    def test_dynamic_cadence_and_idle_recheck(self):
+        info=self.configure(heartbeat=True,drives=True)
+        self.assertEqual(info['heartbeat_mode'],'auto')
+        self.assertEqual(info['interval_minutes'],60)
+        self.assertIn('14:01',info['next_at'])
+        self.when+=timedelta(hours=1)
+        beat=self.claim()
+        self.assertEqual(self.info()['interval_minutes'],30)
+        self.assertIn('14:31',self.info()['next_at'])
+        data=dict(id=beat['id'],agent_id='codex',status='quiet',drive_feedback={'satisfied':'attachment'})
+        self.ext.beat_result('blue',data)
+        self.assertTrue(self.ext.beat_result('blue',data)['duplicate'])
+        self.restart()
+        self.assertEqual(self.info()['interval_minutes'],60)
+        self.assertIn('15:01',self.info()['next_at'])
+        self.when+=timedelta(hours=1)
+        self.finish(self.claim(),'quiet')
+        self.assertIn('15:31',self.info()['next_at'])
+        self.when+=timedelta(minutes=26)
+        self.close(self.ask())
+        self.when+=timedelta(minutes=4)
+        self.assertIsNone(self.claim('api'))
+        self.assertEqual(self.info()['recent'][0]['status'],'recent')
+        self.assertIn('16:01',self.info()['next_at'])
+        self.when+=timedelta(minutes=30)
+        beat=self.claim('api')
+        self.assertIsNone(self.claim('api'))
+        self.when+=timedelta(minutes=5)
+        self.assertRaises(Problem,self.finish,beat,'sending')
+        self.ext.maintain()
+        self.assertEqual(self.info()['recent'][0]['status'],'expired')
+        self.when+=timedelta(hours=7,minutes=21)
+        self.ext.maintain()
+        self.assertEqual(self.info()['recent'][0]['status'],'missed')
+        self.assertGreater(datetime.fromisoformat(self.info()['next_at']),self.when)
+
+    def test_dynamic_cadence_modes_and_rest(self):
+        info=self.configure(heartbeat=True,drives=True)
+        state=info['state']
+        for peak,minutes in [(25,60),(50,45),(75,30),(100,30)]:
+            state['values']['想念']=peak
+            self.assertEqual(drives.heartbeat_minutes(state),minutes)
+        for name,level in [('疲劳',72),('压力',75)]:
+            state['values'][name]=level
+            self.assertEqual(drives.heartbeat_minutes(state),60)
+            state['values'][name]=10
+        self.assertRaises(Problem,self.ext.configure,'blue',dict(rev=info['rev'],heartbeat_mode='fast'))
+        hourly=self.ext.configure('blue',dict(rev=info['rev'],heartbeat_mode='hourly'))
+        self.assertEqual(hourly['heartbeat_mode'],'hourly')
+        self.assertIn('14:00',hourly['next_at'])
+        self.engine.edit_note('blue',dict(title='看展',body='今天',kind='plan',due='2026-03-01'))
+        auto=self.ext.configure('blue',dict(rev=hourly['rev'],heartbeat_mode='auto'))
+        self.assertEqual(auto['interval_minutes'],30)
+        self.assertIn('13:31',auto['next_at'])
+        self.assertIn('14:00',self.configure(drives=False)['next_at'])
+        self.assertIsNone(self.configure(heartbeat=False)['interval_minutes'])
+
+    def test_old_heartbeat_spaces_keep_hourly_mode(self):
+        self.configure(heartbeat=True)
+        with self.engine.db(True) as db:
+            db.execute('ALTER TABLE extensions RENAME TO newer')
+            db.execute("""CREATE TABLE extensions(space TEXT PRIMARY KEY, images INTEGER DEFAULT 0,
+                heartbeat INTEGER DEFAULT 0, drives INTEGER DEFAULT 0, rev INTEGER DEFAULT 0,
+                writer TEXT,last_chat INTEGER,due INTEGER,state TEXT,updated INTEGER)""")
+            db.execute("""INSERT INTO extensions SELECT space,images,heartbeat,drives,rev,writer,
+                          last_chat,due,state,updated FROM newer""")
+        self.restart()
+        self.assertEqual(self.info()['heartbeat_mode'],'hourly')
+        self.assertIn('14:00',self.configure(drives=True)['next_at'])
+        self.assertEqual(self.engine.dashboard('green')['extensions']['heartbeat_mode'],'auto')
+        self.restart()
+        self.assertEqual(self.info()['heartbeat_mode'],'hourly')
 
     def test_clock_skip_and_resume(self):
         self.configure(heartbeat=True)

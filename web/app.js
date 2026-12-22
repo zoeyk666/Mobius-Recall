@@ -112,7 +112,8 @@ function noteList(){
 }
 function notes(){return h1('记忆库','维护共享记录，点击条目可编辑、钉住或停用。',btn('note','新增记忆','add','solid'))+`<section class="card list"><div class="tools"><select id="filter" aria-label="记忆类型">${Object.entries({'':'全部类别',...kind,paused:'已停用'}).map(([k,v])=>`<option value="${k}" ${filter===k?'selected':''}>${v}</option>`).join('')}</select><input id="find" type="search" placeholder="按标题或内容查找…" aria-label="搜索记录" value="${esc(search)}"></div><div id="entries">${noteList()}</div></section>`}
 function receipts(){return h1('召回回执','按请求核对候选、选中、主动回看、上下文和缓存用量。')+`<section class="card ledger">${recRows(d.receipts)}</section>`}
-function weekly(){return h1('七日前情','每 10 轮确认内容形成一批，逐日从详细记录过渡到简要记录和核心片段。')+`<section class="card list">${head('当前摘要',pill(d.stats.jobs+' 批待整理','warm'))}
+function weekly(){return h1('七日前情','每 10 轮整理一批。近两天、第 3–4 天、第 5–7 天按 60%、25%、15% 分配 3,600 字的预算。')+`<section class="card list">${head('当前摘要',pill(d.stats.jobs+' 批待整理','warm'))}
+ ${d.batches.map(b=>`<div class="line"><span>#${b.first_seq}–${b.last_seq} · 第 ${b.attempt} 次 · ${b.status==='failed'?'整理暂停':b.running?'正在整理':'等待重试'}</span>${b.status==='failed'?btn('retryBatch','重新排队','','',b.job):''}</div>`).join('')}
  ${d.summaries.slice().reverse().map(a=>`<button class="entry week" data-action="source" data-id="${a.seq}"><time>${a.day}</time><span>${esc(a.text)}</span>${icon('right',16)}</button>`).join('')||empty('暂无七天内的摘要。')}</section>`}
 function turns(){return h1('对话原文','只展示最近 100 轮已确认的完整问答。',btn('import','导入历史','upload','solid'))+`<section class="card list">${d.turns.map(t=>`<button class="entry" data-action="source" data-id="${t.seq}">${pill('#'+t.seq)}<span><b>${esc(t.question)}</b><small>${esc(t.answer)}</small></span><time>${when(t.stamp)}</time>${icon('right',16)}</button>`).join('')||empty('尚无原文，可导入已有记录。')}</section>`}
 function manage(){return h1('Agent 管理','在已有后端调用模型。这里只管理上下文和窗口预算。',btn('agent','新增 Agent','add','solid'))+
@@ -120,10 +121,10 @@ function manage(){return h1('Agent 管理','在已有后端调用模型。这里
  <p>${esc(a.id)} · ${a.mode==='persistent'?'持久会话':'独立请求'} · ${a.mode==='persistent'?'触发 '+num(a.high)+'，保留 '+num(a.low):'最多 '+a.pairs+' 轮，原话预算 '+num(Math.min(32768,a.low))}</p>
  <div class="track"><i style="width:${Math.min(100,100*(a.usage||0)/a.high)}%"></i></div>
  <small>上次输入和输出估计占用 ${num(a.usage)} / ${num(a.high)} tokens · ${d.tokenizer==='estimate'?'本地估算':'o200k_base'}</small></section>`).join('')}
-const beatLabel={ready:'等待后端领取',claimed:'正在处理',sending:'等待送达确认',quiet:'保持安静',recent:'五分钟内有对话',busy:'正在回复',delivered:'已留言',missed:'错过整点',cancelled:'已取消',expired:'已过期',unknown:'待核对',failed:'未完成'};
+const beatLabel={ready:'等待后端领取',claimed:'正在处理',sending:'等待送达确认',quiet:'保持安静',recent:'五分钟内有对话',busy:'正在回复',delivered:'已留言',missed:'错过检查',cancelled:'已取消',expired:'已过期',unknown:'待核对',failed:'未完成'};
 const optInfo={
- images:['图片找回','从对话和记忆定位旧图，先比对缩略图，再打开选中的原图。','原图由你的应用保管。请接入附件权限检查和看图模型。使用云端模型时，会向它发送缩略图和选中的原图。','photo'],
- heartbeat:['心跳','每小时整点，当前主 Agent 可以回顾近况和约定，自行决定是否留言。','主线正在回复或过去 5 分钟内有对话时，跳过这次，下一次时间不变。需后端持续领取任务。即使没有留言，模型调用也可能消耗额度。','pulse'],
+ images:['图片找回','从对话和记忆定位旧图，可接着追问。每次先核对缩略图，再打开原图。','原图由你的应用保管。请接入附件权限检查和看图模型。使用云端模型时，会向它发送缩略图和选中的原图。','photo'],
+ heartbeat:['心跳','固定整点或随八维驱力每 30–60 分钟检查，当前主 Agent 自行决定是否留言。','主线正在回复或过去 5 分钟内有对话时，跳过这次。需后端持续领取任务。即使没有留言，模型调用也可能消耗额度。','pulse'],
  drives:['八维驱力','同一空间的回复端共用八项状态，随时间、互动和计划变化。','状态给 Agent 提供参考，单独开启不会主动发消息。开启心跳后，主 Agent 也能参考这些状态。关闭后暂停变化，重新开启时沿用上次的数值。','layers']
 };
 function extensions(){
@@ -132,9 +133,11 @@ function extensions(){
  function content(k){
   if(k==='images')return '<div class="optline"><span>已关联 '+num(x.image_count)+' 张图片</span>'+jump('receipts','查看回执')+'</div>';
   if(k==='heartbeat'){
-   if(!enabled.heartbeat)return '';
+   const mode=`<div class="optline"><span>${x.heartbeat_mode==='auto'?'动态 · 关闭八维时按整点':'每小时整点'}${x.interval_minutes?' · 当前 '+x.interval_minutes+' 分钟':''}</span>
+    <button class="text" data-action="cadence">调整间隔${icon('down',16)}</button></div>`;
+   if(!enabled.heartbeat)return mode;
    const recent=x.recent[0];
-   return `<div class="optline"><span>下次检查 <strong>${when(x.next_at)}</strong> · UTC${esc(x.next_at.slice(-6))}</span>
+   return mode+`<div class="optline"><span>下次检查 <strong>${when(x.next_at)}</strong> · UTC${esc(x.next_at.slice(-6))}</span>
     <button class="text" data-action="chooseWriter">主 Agent · ${esc(agentName(x.agent_id))}${icon('down',16)}</button></div>
     ${recent?`<details><summary>上次检查 · ${when(recent.slot)}　${beatLabel[recent.status]}</summary>${x.recent.map(b=>`<div class="line"><time>${when(b.slot)}</time><span>${esc(agentName(b.writer))}</span><span>${beatLabel[b.status]}</span></div>`).join('')}</details>`:'<small>还没有心跳记录。需要后端定期领取任务。</small>'}`
   }
@@ -206,6 +209,7 @@ function editNote(id){
  (n?`<input type="hidden" name="id" value="${n.id}"><input type="hidden" name="rev" value="${n.rev}">`:'')+
  input('title','标题',n?.title||'','required maxlength="120"')+choices('kind','类别',kind,n?.kind||'memory')+
  area('body','记忆内容',n?.body||'',4000)+
+ (n?.evidence||[]).map(c=>btn('source','#'+c.seq+' · '+(c.speaker==='user'?'用户':'助手')+'第 '+c.part+' 条 · 字符 '+(c.start+1)+'–'+c.end,'','quiet',c.seq)).join('')+
  `<div id="dueRow" ${n?.kind==='plan'?'':'hidden'}>${input('due','截止日期（可选）',n?.due||'','type="date"')}</div>`+check('pinned','钉住，作为共享准则带入',n?.pinned)+check('active','启用这条记忆',n?n.active:true),
  'memory',n?.source?btn('source','看原文','','quiet',n.source):'')
 }
@@ -232,6 +236,7 @@ async function showReceipt(id){
  pop('召回回执',`<div class="quote">${esc(r.query||'内容已隐藏')}</div>
  ${row('回复端',agentName(r.agent_id))}${row('状态',statuses[r.status])}${row('召回路径',r.route||'—')}${row('上下文',modes[w.action]||'—')}
  ${row('本次补入',num(w.history_pairs)+' 轮原话 · '+num(w.week_items)+' 条前情')}
+ ${w.history_tokens!=null?row('原话窗口',num(w.history_tokens)+' tokens'+(w.history_rolled?' · 已批量滑动':'')):''}
  ${row('输入 / 命中缓存 / 输出',[u.input_tokens,u.cached_tokens,u.output_tokens].map(num).join(' / '))}
  ${row('已报告费用',u.cost??'—')}${row('选择器输入用量',num(r.usage?.input_tokens))}
  <h3>选入记忆 · ${r.selected?.length||0}</h3>${records(r.selected||[])||'<p>没有选入记忆。</p>'}
@@ -273,6 +278,9 @@ document.addEventListener('click',async e=>{
    switch(action){
     case 'toggle':await toggle(button,id);break;
     case 'chooseWriter':writerForm();break;
+    case 'cadence':pop('心跳间隔',choices('heartbeat_mode','检查方式',{auto:'随八维驱力调整 · 30–60 分钟',hourly:'每小时整点'},d.extensions.heartbeat_mode)+
+      '<p>动态模式需要开启八维驱力。缩短间隔可能增加模型费用。</p>','cadence');break;
+    case 'retryBatch':await api('batch/retry',{job:id});await reload();notify('已重新排队');break;
     case 'menu':document.body.classList.add('open');$('#veil').hidden=false;break;
     case 'close':modal.close();break;
     case 'logout':login();break;
@@ -311,7 +319,9 @@ document.addEventListener('submit',async e=>{
  try{
     if(op==='login'){token=v.token.trim();return await start()}
     if(op==='preview')return await probe(v.query);
-    if(op==='writer'){
+    if(op==='cadence'){
+      await api('extensions',{rev:d.extensions.rev,heartbeat_mode:v.heartbeat_mode})
+    }else if(op==='writer'){
       await api('writer',v)
     }else if(op==='agent'){
       for(const k of ['low','high','pairs','rev'])v[k]=Number(v[k]);

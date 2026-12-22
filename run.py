@@ -39,7 +39,13 @@ def main():
         print('控制台  http://127.0.0.1:'+str(server.server_port),flush=True)
         print('令牌目录 ',directory,'  admin.key 用于管理，backend.key 用于现有后端。',flush=True)
         if opts.demo:print('演示模式，自动登录。请勿填写真实资料。',flush=True)
+        stop=None
+        if not opts.demo and os.environ.get('MOBIUS_SUMMARY_URL'):
+            from mobius import worker
+            stop=worker.start(engine,os.environ['MOBIUS_SUMMARY_URL'],os.environ.get('MOBIUS_SUMMARY_KEY',''))
         try:server.serve_forever()
         except KeyboardInterrupt:pass
+        finally:
+            if stop:stop.set()
 
 if __name__=='__main__':main()

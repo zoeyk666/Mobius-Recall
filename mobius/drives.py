@@ -154,3 +154,15 @@ def snapshot(state, plans, day):
         focus = 'fatigue'
     return dict(values={LABELS[k]:round(values[k]*100,1) for k in DRIVES},
                 focus=LABELS.get(focus,'随心'))
+
+
+def heartbeat_minutes(snapshot):
+    """Use the strongest active drive. Fatigue and stress call for a longer rest."""
+    values=snapshot['values']
+    if (values[LABELS['fatigue']]>=100*FATIGUE_GATE or
+            values[LABELS['stress']]>=100*DEFAULT_INTENT_THRESHOLD):
+        return 60
+    peak=max(values[LABELS[k]] for k in DRIVES if k not in ('fatigue','stress'))
+    # From the resting baseline to the intent threshold, in five-minute steps.
+    fraction=(peak-25)/(100*DEFAULT_INTENT_THRESHOLD-25)
+    return 60-5*round(6*max(0,min(1,fraction)))

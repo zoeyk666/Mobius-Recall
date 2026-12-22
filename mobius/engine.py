@@ -81,9 +81,10 @@ class Engine:
         self.path=Path(path)
         self.path.parent.mkdir(exist_ok=True,parents=True,mode=0o700)
         self.selector=selector or recall.Recall()
+        from . import evidence, batches
         with self.db() as c:
             c.execute('PRAGMA journal_mode=WAL')
-            c.executescript(SCHEMA)
+            c.executescript(SCHEMA+evidence.SCHEMA+batches.SCHEMA)
         from .extensions import Modules
         self.ext=Modules(self,clock)
         self.path.chmod(0o600)
@@ -150,6 +151,9 @@ class Engine:
             require(old['rev']==n.get('rev'),'版本已变，请刷新',409)
             key=old['id'];rev=old['rev']+1;source=old['source'];ts=old['stamp']
             if source is not None:one(db,'SELECT seq FROM turns WHERE space=? AND seq=? AND hidden=0',s,source)
+            if n.get('active',True):
+                require(not db.execute('''SELECT 1 FROM citations c JOIN turns t ON t.space=c.space AND t.seq=c.seq
+                            WHERE c.space=? AND c.note=? AND t.hidden=1''',(s,key)).fetchone(),'关联引文已撤回',409)
             if old['body']!=body or old['title']!=title or not n.get('active',True):db.execute('DELETE FROM vectors WHERE space=?',(s,))
         else:key=uid();rev=1;ts=at if source is not None else now()
         active=n.get('active',True);require(type(active) is bool)
@@ -168,6 +172,7 @@ class Engine:
         return {'id':key,'rev':rev}
 
     def edit_note(self,s,n):
+        require('evidence' not in n,'请通过整理或送达接口绑定引文')
         with self.db(True) as db:
             one(db,'SELECT id FROM spaces WHERE id=?',s)
             return self.put_note(db,s,n,n.get('source'))
@@ -256,7 +261,7 @@ class Engine:
                     **({'images':images} if flags['images'] and policy!='off' else {}),
                     'sources':[dict(r,title=lookup[r['id']]['title']) for r in refs],
                     'retrieval':{**{k:report[k] for k in ('route','usage','degraded','ms')},
-                                 'candidate_count':len(report['candidates']),'selected_count':len(selected)},
+                                 'resolution':report.get('resolution','direct'),'candidate_count':len(report['candidates']),'selected_count':len(selected)},
                     **({'items':[dict(id=x['id'],title=x['title'],body=x['body'],source=x.get('source')) for x in selected]} if preview else {})}
         except BaseException:
             if not preview:
@@ -300,23 +305,31 @@ class Engine:
             else:
                 item=one(db,'SELECT id,rev,title,body,source FROM notes WHERE space=? AND id=? AND active=1',s,ident)
             require(req.get('rev',old.get('rev',item['rev']))==item['rev'] and old.get('rev',item['rev'])==item['rev'],'来源已更新',409)
+            from . import evidence
+            citations=evidence.read(db,s,ident)
             seq=item['source'];rows=[]
             if seq:
                 lo=seq-number(req.get('before',0),0,8);hi=seq+number(req.get('after',0),0,8)
                 rows=many(db,'SELECT seq,stamp,writer,question,answer FROM turns WHERE space=? AND seq BETWEEN ? AND ? AND hidden=0 ORDER BY seq',s,lo,hi)
                 require(any(x['seq']==seq for x in rows),'原文已不可见',404)
+                extra={x['seq'] for x in citations}-{r['seq'] for r in rows}
+                for key in sorted(extra):
+                    rows.append(one(db,'SELECT seq,stamp,writer,question,answer FROM turns WHERE space=? AND seq=? AND hidden=0',s,key))
+                rows.sort(key=lambda r:r['seq'])
             elif ident.startswith('t'):raise Problem(404,'原文已不可见')
             mark={'id':ident,'rev':item['rev'],'source':seq,'seqs':[x['seq'] for x in rows]}
             if mark not in result['opened']:
                 require(len(result['opened'])<12,'本轮回看数量已达上限')
                 result['opened'].append(mark)
             db.execute('UPDATE receipts SET report=? WHERE id=?',(wire(result),ticket))
-            return {'item':item,'turns':rows}
+            return {'item':item,'turns':rows,'evidence':citations}
 
 
-    def _append(self,db,s,ticket,a,q,answer,ts):
+    def _append(self,db,s,ticket,a,q,answer,ts,data):
         seq=db.execute('SELECT coalesce(max(seq),0)+1 FROM turns WHERE space=?',(s,)).fetchone()[0]
         db.execute('INSERT INTO turns VALUES(?,?,?,?,?,?,?,0)',(s,seq,ticket,a,q,answer,ts))
+        from . import evidence
+        evidence.boundaries(db,s,seq,data,q,answer)
         self.bump(db,s)
         self._collect(db,s)
         return seq
@@ -353,7 +366,7 @@ class Engine:
                     require(old[2] or tuple(old[:2])==(q,ans),'来源编号重复且内容有变化',409)
                     skipped+=1;continue
                 writer=identifier(pair.get('agent_id','import'))
-                seq=self._append(db,s,key,writer,q,ans,stamp(pair.get('stamp',now())))
+                seq=self._append(db,s,key,writer,q,ans,stamp(pair.get('stamp',now())),pair)
                 if pair.get('images'):
                     from . import pictures
                     require(self.ext.cfg(db,s)['images'],'导入图片前请先启用图片找回',409)
@@ -362,22 +375,31 @@ class Engine:
             if count:self.bump(db,s,True)
         return {'imported':count,'skipped':skipped}
 
-    def batch(self,s):
-        with self.db() as db:
-            job=db.execute("SELECT * FROM jobs WHERE space=? AND status='ready' ORDER BY first_seq LIMIT 1",(s,)).fetchone()
+    def batch(self,s,claim=False):
+        from . import batches
+        with self.db(True) as db:
+            job=batches.take(db,s,self.ext.time(),claim)
             if not job:return {'job':None}
             rows=many(db,'SELECT seq,stamp AS at,question AS user,answer AS assistant FROM turns WHERE space=? AND seq BETWEEN ? AND ? AND hidden=0 ORDER BY seq',s,job['first_seq'],job['last_seq'])
             earlier=[x for x in self._summaries(db,s) if x['seq']<job['first_seq']]
             guide=weekly.GUIDE.replace('北京时间',datetime.now(ZONE).strftime('UTC%z'))
-            return {'job':job['job'],'turns':rows,'previous':earlier,'instructions':guide}
+            result=dict(job=job['job'],turns=rows,previous=earlier,instructions=guide)
+            if claim:
+                result.update(lease=job['lease'],attempt=job['attempt'],expires_at=job['due'])
+                result['instructions']+=' 可在同一个对象内提供 memories 数组。每条包含 kind（memory、person 或 object）、title、body、source（本批主轮号）、evidence（引文列表）。每段引文只含 seq、speaker（user 或 assistant）、quote（逐字原文），重复出现时加从零开始的字符偏移 start。主轮也须引用。不要把助手推测当成用户事实。'
+            return result
 
     def summarize(self,s,data):
         key=identifier(data.get('job'))
         with self.db(True) as db:
             j=one(db,'SELECT * FROM jobs WHERE job=? AND space=?',key,s)
             if j['status']=='done':return {'status':'done','duplicate':True}
-            require(j['status']=='ready','原轮次已撤回',409)
-            rows=many(db,'SELECT seq,stamp AS at FROM turns WHERE space=? AND seq BETWEEN ? AND ? AND hidden=0',s,j['first_seq'],j['last_seq'])
+            from . import batches,evidence
+            current=batches.validate(db,j,data,self.ext.time())
+            self._expire(db,s)
+            if db.execute("SELECT 1 FROM receipts WHERE space=? AND status='preparing'",(s,)).fetchone():
+                raise Problem(409,'正在召回，请稍后提交同一结果',busy=True)
+            rows=many(db,'SELECT seq,stamp AS at,question AS user,answer AS assistant FROM turns WHERE space=? AND seq BETWEEN ? AND ? AND hidden=0',s,j['first_seq'],j['last_seq'])
             require(len(rows)==10,'缺少可见原文',409)
             prior=[x for x in self._summaries(db,s) if x['seq']<j['first_seq']]
             raw=weekly.encode({'items':data.get('items')},{'turns':rows,'previous':prior})
@@ -385,14 +407,19 @@ class Engine:
             for seq,day,tiers,replaces in json.loads(raw[3:]):
                 entry=dict(zip(weekly.FIELDS,tiers),seq=seq,day=day,replaces=replaces,origin='summary')
                 db.execute('INSERT INTO fragments VALUES(?,?,?,?)',(s,seq,day,wire(entry)))
+            turns={r['seq']:r for r in rows}
             changes=data.get('memories',[])
             require(isinstance(changes,list) and len(changes)<=10)
             for n in changes:
                 require(isinstance(n,dict) and 'id' not in n and n.get('kind','memory') in ('memory','person','object') and not n.get('pinned'))
                 require(n.get('source') in [row['seq'] for row in rows],'缺少批内来源')
-                self.put_note(db,s,n,n['source'],'summary')
+                note=self.put_note(db,s,n,n['source'],'summary')
+                if current or 'evidence' in n:
+                    evidence.bind(db,s,note['id'],n['source'],n.get('evidence'),turns)
             db.execute("UPDATE jobs SET status='done' WHERE job=?",(key,))
-            self.bump(db,s,True)
+            db.execute('DELETE FROM batch_attempts WHERE job=?',(key,))
+            # Compilation rechecks the week hash. Keep the delivered API cut.
+            self.bump(db,s)
         return {'status':'done','duplicate':False}
 
     def commit(self,s,req):
@@ -413,7 +440,7 @@ class Engine:
                 db.execute('UPDATE extensions SET last_chat=? WHERE space=?',(self.ext.time(),s))
                 if r['policy']!='off' and not local_only(answer):
                     question=r['query']
-                    seq=self._append(db,s,ticket,r['agent'],question,answer,r['stamp'])
+                    seq=self._append(db,s,ticket,r['agent'],question,answer,r['stamp'],req)
                     self.ext.delivered(db,s,seq,r,req,report)
                     state=json.loads(r['staged'] or '{}')
                     estimate=report['window']['estimated_input']
@@ -425,14 +452,20 @@ class Engine:
                     require(isinstance(actions,list) and len(actions)<=12)
                     for n in actions:
                         require(isinstance(n,dict))
-                        self.put_note(db,s,n,seq,r['agent'])
+                        require('evidence' not in n or 'id' not in n,'仅新建记忆可绑定当轮引文')
+                        note=self.put_note(db,s,n,seq,r['agent'])
+                        if 'evidence' in n:
+                            from . import evidence
+                            evidence.bind(db,s,note['id'],seq,n['evidence'],{seq:dict(user=question,assistant=answer)},current=True)
                     if not actions and re.match('^(?:请|帮我|麻烦你)?(?:记住|记下|记得保存)[，,:： ]?',question):
                         self.put_note(db,s,dict(title=question[:36],body=question),seq,r['agent'])
                 else:
                     report['excluded']=True
             if not seq:
-                # The provider may have seen uncommitted text. Never assume a warm continuation.
-                db.execute('DELETE FROM windows WHERE space=? AND agent=?',(s,r['agent']))
+                # A CLI may have seen uncommitted text. Independent API calls
+                # can still resume the last delivered edge and prefix.
+                db.execute("""DELETE FROM windows WHERE space=? AND agent=?
+                              AND json_type(state,'$.api') IS NULL""",(s,r['agent']))
             db.execute('UPDATE receipts SET status=?,query=?,report=?,staged=NULL,proof=?,seq=? WHERE id=?',
                        (status,question,wire(report),proof,seq,ticket))
         return {'receipt_id':ticket,'status':status,'duplicate':False,'seq':seq}
@@ -444,11 +477,15 @@ class Engine:
             if not row['hidden']:
                 db.execute("UPDATE turns SET hidden=1,question='',answer='' WHERE space=? AND seq=?",(s,seq))
                 db.execute('UPDATE notes SET active=0,rev=rev+1 WHERE space=? AND source=?',(s,seq))
+                db.execute('''UPDATE notes SET active=0,rev=rev+1 WHERE space=? AND active=1 AND id IN
+                            (SELECT note FROM citations WHERE space=? AND seq=?)''',(s,s,seq))
+                db.execute('DELETE FROM bubbles WHERE space=? AND seq=?',(s,seq))
                 db.execute('DELETE FROM pictures WHERE space=? AND seq=?',(s,seq))
                 db.execute("UPDATE receipts SET query=NULL WHERE id=?",(row['receipt'],))
                 job=db.execute('SELECT first_seq,last_seq,job FROM jobs WHERE space=? AND ? BETWEEN first_seq AND last_seq',(s,seq)).fetchone()
                 if job:
                     db.execute('DELETE FROM fragments WHERE space=? AND seq BETWEEN ? AND ?',(s,job[0],job[1]))
+                    db.execute('DELETE FROM batch_attempts WHERE job=?',(job[2],))
                     db.execute("UPDATE jobs SET status='withdrawn' WHERE job=?",(job[2],))
                     db.execute("UPDATE notes SET active=0,rev=rev+1 WHERE author='summary' AND space=? AND source BETWEEN ? AND ? AND active=1",(s,job[0],job[1]))
                 db.execute("DELETE FROM vectors WHERE space=?",(s,))
@@ -467,8 +504,14 @@ class Engine:
                          route=report.get('route',''),ms=report.get('ms',0),usage=report.get('usage_main',{}),
                          action=report.get('window',{}).get('action',''))
             notes=many(db,'SELECT * FROM notes WHERE space=? ORDER BY active DESC,pinned DESC,stamp DESC,rowid DESC',s)
+            cited={}
+            for n_id,seq,speaker,part,start,end in db.execute('''SELECT c.note,c.seq,c.speaker,c.part,c.start,c.end
+                    FROM citations c JOIN notes n ON n.id=c.note AND n.space=c.space
+                    WHERE c.space=? AND n.active=1 ORDER BY c.seq,c.speaker DESC,c.start''',(s,)):
+                cited.setdefault(n_id,[]).append(dict(seq=seq,speaker=speaker,part=part,start=start,end=end))
             deadlines=dict(db.execute('SELECT id,day FROM deadlines WHERE space=?',(s,)))
             for n in notes:
+                if n['id'] in cited:n['evidence']=cited[n['id']]
                 if n['id'] in deadlines:n['due']=deadlines[n['id']]
             turns=many(db,'SELECT seq,writer,question,answer,stamp FROM turns WHERE space=? AND hidden=0 ORDER BY seq DESC LIMIT 100',s)
             for a in agents:
@@ -481,8 +524,12 @@ class Engine:
                       sum(json_extract(report,'$.usage_main.cost')) AS cost
                       FROM receipts WHERE space=? AND status='delivered'""",s)
             totals['turns']=db.execute('SELECT count(*) FROM turns WHERE space=? AND hidden=0',(s,)).fetchone()[0]
+            from . import batches
+            batches.recover(db,s,self.ext.time())
             totals['jobs']=db.execute("SELECT count(*) FROM jobs WHERE space=? AND status='ready'",(s,)).fetchone()[0]
-            return dict(space=info,agents=agents,notes=notes,turns=turns,receipts=recent,stats=totals,
+            queue=many(db,"""SELECT job,first_seq,last_seq,status,attempt,due,reason,lease IS NOT NULL AS running
+                          FROM jobs JOIN batch_attempts USING(job) WHERE space=? ORDER BY first_seq""",s)
+            return dict(space=info,agents=agents,batches=queue,notes=notes,turns=turns,receipts=recent,stats=totals,
                         extensions=self.ext.report(db,s),
                         summaries=compiler.summaries(self._summaries(db,s),10**12,today()),luna=bool(self.selector.luna_url),
                         vectors=bool(self.selector.embed_url),tokenizer='o200k_base' if window.codec() else 'estimate')

@@ -69,3 +69,18 @@ def block(role,text,ttl=None):
     content=dict(type='input_text',text=text)
     if ttl:content['prompt_cache_breakpoint']={'mode':'explicit','ttl':ttl}
     return dict(role=role,content=[content])
+
+
+def api_roll(rows, pairs, limit=API_HISTORY_TOKENS):
+    """The caller supplies history starting at the last acknowledged edge."""
+    tail, total = api_history(rows, pairs, limit)
+    if len(tail) == len(rows):
+        return tail, False
+    # Make room for another batch. Keep one oversized pair only if it fits
+    # under the hard limit. Never clip a message or drop the current request.
+    first = 0
+    while len(tail) - first > 1 and (len(tail) - first > pairs * 4 // 5 or total > limit * 3 // 4):
+        row = tail[first]
+        total -= pair_tokens(row['question'], row['answer'])
+        first += 1
+    return tail[first:], True

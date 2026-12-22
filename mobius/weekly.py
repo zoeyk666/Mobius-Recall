@@ -1,6 +1,7 @@
 """Original seven-day tiering and source-bound, non-recursive batch format."""
 from datetime import date,datetime,timezone,timedelta
 import json
+from itertools import zip_longest
 from . import privacy as fresh
 MAX_CHARS = 3600
 FIELDS = ('detail', 'brief', 'core')
@@ -41,3 +42,33 @@ def encode(result, data):
             raise ValueError('missing detail')
         items[seq] = [seq, dates[seq], texts, sorted(set(old))]
     return 'W1:' + json.dumps([items[i] for i in sorted(items)], ensure_ascii=False, separators=(',', ':'))
+
+
+def allocate(active):
+    """Reserve time tiers first, then spend any spare space on whole entries."""
+    shares = [MAX_CHARS * weight // 100 for weight in (60, 25, 15)]
+    remaining = MAX_CHARS
+    by_day = {}
+    for seq in reversed(active):
+        tier, row = active[seq]
+        by_day.setdefault(row['day'], []).append(seq)
+    chosen = {}
+    # Try one item from each day before taking a second item from any day.
+    order = [seq for group in zip_longest(*by_day.values())
+             for seq in group if seq is not None]
+    for reserve, candidates in ((True, order), (False, reversed(active))):
+        for seq in candidates:
+            if seq in chosen:
+                continue
+            tier, row = active[seq]
+            cap = shares[tier] if reserve else remaining
+            fields = FIELDS[tier:tier+1] if reserve else FIELDS[tier:]
+            for field in fields:
+                text = row[field]
+                cost = len(text) + len(row['day']) + 2
+                if text and cost <= cap:
+                    chosen[seq] = dict(seq=seq, day=row['day'], text=text)
+                    remaining -= cost
+                    shares[tier] -= cost
+                    break
+    return [chosen[seq] for seq in active if seq in chosen]

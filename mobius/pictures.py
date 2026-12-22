@@ -1,6 +1,6 @@
 """Attachment references, never paths or URLs. Content and access checks live in the host."""
 import json,re
-from .engine import identifier,one,many,require,number,string,uid
+from .engine import identifier,one,require,number,string,uid
 from .privacy import local_only
 from .recall import words,wire,OFF
 
@@ -9,8 +9,18 @@ CREATE TABLE IF NOT EXISTS pictures(
  space TEXT,seq INTEGER,id TEXT PRIMARY KEY,asset TEXT,sha256 TEXT,caption TEXT,agents TEXT,
  UNIQUE(space,seq,asset));
 CREATE INDEX IF NOT EXISTS picture_space ON pictures(space,seq);
+CREATE TABLE IF NOT EXISTS picture_focus(
+ space TEXT PRIMARY KEY,receipt TEXT,group_ids TEXT,chosen_ids TEXT);
 """
 ASK=re.compile(r'照片|图片|图像|相片|(?:这|那|哪|上|几|一)张|找图|原图|photo|picture|image',re.I)
+ORDINAL=re.compile(r'第([0-9]{1,3}|[一二三四五六七八九十两]{1,3})张|最后一张|首张|末张')
+RELATIVE=re.compile(r'下一张|上一张|另一张|其他几?张|其余几?张')
+DETAIL=re.compile(
+    r'^(?:那|所以|你|帮我|请|能不能|可以|能|把|刚才|刚刚|发的|看的|选的|再|接着|仔细|看一下|看看|看|一下|给我|[，, ]){0,6}'
+    r'(?:[这那哪]几?张|[这那]幅|原图|大图|放大|拉近|看清|图[里上中]|照片[里上中]|画面|背景|前景|'
+    r'(?:再|重新)(?:仔细)?看(?:看|一眼|一下)|[左右][上下]角|[左右]边|中间|上面写|里面有|'
+    r'什么颜色|颜色呢|[这那它他她我].{0,8}(?:什么颜色|穿|写着|手里))')
+NUMERALS=('','一','二','三','四','五','六','七','八','九','十','十一','十二')
 
 
 def attach(db,s,seq,writer,images):
@@ -45,7 +55,84 @@ def replace(engine,s,req):
         return {'seq':seq,'count':len(req['images'])}
 
 
+def previous(db,s,seq=None):
+    # Check the last request BEFORE filtering its status. Off, failed and excluded
+    # requests may have no turn, and must not reveal the previous image again.
+    row=db.execute("""SELECT f.group_ids,f.chosen_ids FROM picture_focus f
+        JOIN turns t ON t.space=f.space AND t.receipt=f.receipt
+        WHERE f.space=? AND t.hidden=0 AND t.seq=coalesce(?,(SELECT max(seq) FROM turns WHERE space=?))
+        AND f.receipt=(SELECT id FROM receipts WHERE space=? AND status NOT IN ('preparing','pending')
+                       ORDER BY rowid DESC LIMIT 1)""",(s,seq,s,s)).fetchone()
+    if not row:return [],[]
+    return json.loads(row['group_ids']),json.loads(row['chosen_ids'])
+
+
+def remember(db,s,seq,r,report,attached):
+    """Track one delivered group of opaque IDs, never the right to read it."""
+    if attached:
+        group=[row[0] for row in db.execute('SELECT id FROM pictures WHERE space=? AND seq=? ORDER BY rowid',(s,seq))]
+        chosen=group
+    else:
+        reads=report.get('image_reads',[])
+        seen={m['id'] for m in reads}
+        group=[m['id'] for m in report.get('images',[]) if m['id'] in seen]
+        chosen=[m['id'] for m in reads if m['variant']=='original'] or group
+        if group and followup(r['query']):
+            prior,_=previous(db,s,seq-1)
+            group=prior if set(group)<=set(prior) else []
+    if group:
+        db.execute('INSERT OR REPLACE INTO picture_focus VALUES(?,?,?,?)',(s,r['id'],wire(group),wire(chosen)))
+    else:
+        db.execute('DELETE FROM picture_focus WHERE space=?',(s,))
+
+
+def followup(q):
+    if '放大招' in q:return False
+    # Explicit descriptions start a fresh lookup even when introduced by “那张”.
+    noun=re.search(r'照片|相片|图片|图像',q)
+    if noun:
+        prefix=ORDINAL.sub('',RELATIVE.sub('',q[:noun.start()]))
+        if re.sub(r'请|帮我|再|仔细|看看|看|刚才|刚刚|上面|之前选的|这|那|哪|几|一|张|[，, ]','',prefix):
+            return False
+    return ORDINAL.search(q) or RELATIVE.search(q) or DETAIL.search(q.strip())
+
+
+def continued(db,s,agent,q):
+    group,chosen=previous(db,s)
+    if not group:return []
+    target=chosen
+    order=ORDINAL.search(q)
+    relative=RELATIVE.search(q)
+    if order:
+        word=order[1]
+        if not word:n=1 if order[0]=='首张' else len(group)
+        elif word.isdecimal():n=int(word)
+        elif word=='两':n=2
+        elif word in NUMERALS:n=NUMERALS.index(word)
+        else:return []
+        if not 1<=n<=len(group):return []
+        target=[group[n-1]]
+    elif relative:
+        if relative[0] in ('上一张','下一张'):
+            if len(chosen)!=1:return []
+            pos=group.index(chosen[0])+(1 if relative[0]=='下一张' else -1)
+            if not 0<=pos<len(group):return []
+            target=[group[pos]]
+        else:target=[key for key in group if key not in chosen]
+    elif re.search('[这那哪]几张|哪张',q):
+        target=group
+    result=[]
+    for key in target:
+        row=db.execute("""SELECT p.id,p.seq,p.agents,t.stamp FROM pictures p
+                JOIN turns t ON t.space=p.space AND t.seq=p.seq
+                WHERE p.space=? AND p.id=? AND t.hidden=0""",(s,key)).fetchone()
+        if row and agent in json.loads(row['agents']):
+            result.append(dict(id=row['id'],seq=row['seq'],stamp=row['stamp']))
+    return result[:6]
+
+
 def candidates(db,s,agent,q,refs):
+    if followup(q):return continued(db,s,agent,q)
     linked={m['source'] for m in refs if m.get('source')}
     explicit=ASK.search(q)
     if not linked and not explicit:return []
@@ -82,6 +169,8 @@ def access(engine,s,req):
                 and not info.get('images_revoked'),'本轮已关闭图片回看',409)
         item=next((x for x in info.get('images',[]) if x['id']==target),None)
         require(item,'本轮没有这张候选图',404)
+        if followup(r['query']):
+            require(target in previous(db,s)[0],'追问来源已失效',409)
         row=one(db,"""SELECT p.* FROM pictures p JOIN turns t ON t.space=p.space AND t.seq=p.seq
                     WHERE p.id=? AND p.space=? AND p.seq=? AND t.hidden=0""",target,s,item['seq'])
         require(r['agent'] in json.loads(row['agents']),'无权访问该图片',403)

@@ -3,7 +3,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import urlsplit,parse_qs
 from pathlib import Path
 import hmac, json, sqlite3, secrets, time
-from . import pictures
+from . import pictures, batches
 from .engine import Problem, identifier, require
 
 ROOT=Path(__file__).resolve().parents[1]/'web'
@@ -106,10 +106,13 @@ class Handler(BaseHTTPRequestHandler):
                     '/v1/writer':engine.ext.select_writer,
                     '/v1/heartbeat/claim':engine.ext.claim,
                     '/v1/heartbeat/result':engine.ext.beat_result,
+                    '/v1/batch/claim':lambda s,r:engine.batch(s,claim=True),
+                    '/v1/batch/fail':lambda s,r:batches.failure(engine,s,r),
                     '/v1/commit':engine.commit,'/v1/summarize':engine.summarize,
                     '/v1/preview':lambda s,r:engine.recall(s,r,preview=True)}
             if path in routes:return self.send(200,routes[path](space,data))
             require(scope=='admin','管理权限不足',403)
+            if path=='/v1/batch/retry':return self.send(200,batches.retry(engine,space,data))
             if path=='/v1/extensions':return self.send(200,engine.ext.configure(space,data))
             if path=='/v1/agents':return self.send(200,engine.edit_agent(space,data))
             if path=='/v1/memories':return self.send(200,engine.edit_note(space,data))

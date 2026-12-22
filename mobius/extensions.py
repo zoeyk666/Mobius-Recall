@@ -9,7 +9,8 @@ MODULES=('images','heartbeat','drives')
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS extensions(
  space TEXT PRIMARY KEY, images INTEGER DEFAULT 0, heartbeat INTEGER DEFAULT 0, drives INTEGER DEFAULT 0,
- rev INTEGER DEFAULT 0, writer TEXT, last_chat INTEGER, due INTEGER, state TEXT, updated INTEGER);
+ rev INTEGER DEFAULT 0, writer TEXT, last_chat INTEGER, due INTEGER, state TEXT, updated INTEGER,
+ heartbeat_mode TEXT DEFAULT 'auto', interval_minutes INTEGER DEFAULT 60);
 CREATE TABLE IF NOT EXISTS deadlines(space TEXT,id TEXT,day TEXT,PRIMARY KEY(space,id));
 CREATE TABLE IF NOT EXISTS beats(
  space TEXT,slot INTEGER,id TEXT UNIQUE,writer TEXT,status TEXT,created INTEGER,
@@ -45,7 +46,13 @@ class Modules:
         self.clock=clock or (lambda:datetime.now(ZONE))
         with engine.db(True) as db:
             db.executescript(SCHEMA)
+            db.execute('BEGIN IMMEDIATE')
             db.execute('INSERT OR IGNORE INTO extensions(space) SELECT id FROM spaces')
+            if 'heartbeat_mode' not in {r['name'] for r in db.execute('PRAGMA table_info(extensions)')}:
+                # Preserve the original call frequency of existing subscriptions.
+                db.execute("ALTER TABLE extensions ADD COLUMN heartbeat_mode TEXT DEFAULT 'auto'")
+                db.execute('ALTER TABLE extensions ADD COLUMN interval_minutes INTEGER DEFAULT 60')
+                db.execute("UPDATE extensions SET heartbeat_mode='hourly' WHERE heartbeat=1")
 
     def time(self):
         return int(self.clock().timestamp())
@@ -68,6 +75,24 @@ class Modules:
         if c['drives']:
             return drives.snapshot(self.state(c,t),plans(db,c['space']),datetime.fromtimestamp(t,ZONE).date())
 
+    @staticmethod
+    def adaptive(c):
+        return c['heartbeat_mode']=='auto' and c['drives']
+
+    def schedule(self,db,c,t,slot=None):
+        if not c['heartbeat']:
+            due,minutes=None,60
+        elif self.adaptive(c):
+            minutes=drives.heartbeat_minutes(self.snapshot(db,c,t))
+            # A long outage starts a new interval instead of replaying missed tasks.
+            base=slot if slot is not None and t-slot<300 else t
+            due=base+minutes*60
+        else:
+            local=datetime.fromtimestamp(t,ZONE)
+            due=int((local.replace(minute=0,second=0,microsecond=0)+timedelta(hours=1)).timestamp())
+            minutes=60
+        db.execute('UPDATE extensions SET due=?,interval_minutes=? WHERE space=?',(due,minutes,c['space']))
+
     def apply(self,db,c,t,data,chat):
         if not c['drives']:return
         state=self.state(c,t)
@@ -80,6 +105,7 @@ class Modules:
         for b in beats:b['slot']=iso(b['slot'])
         return dict(enabled={name:bool(c[name]) for name in MODULES},rev=c['rev'],
                     agent_id=c['writer'],next_at=iso(c['due']),recent=beats,
+                    heartbeat_mode=c['heartbeat_mode'],interval_minutes=c['interval_minutes'] if c['heartbeat'] else None,
                     image_count=db.execute('SELECT count(*) FROM pictures WHERE space=?',(s,)).fetchone()[0],
                     state=self.snapshot(db,c,self.time()))
 
@@ -88,14 +114,16 @@ class Modules:
         db.execute("UPDATE beats SET status='cancelled' WHERE space=? AND status IN ('ready','claimed','sending')",(s,))
 
     def configure(self,s,req):
-        changes=req.get('enabled')
-        require(isinstance(changes,dict) and changes and set(changes)<=set(MODULES)
+        changes=req.get('enabled',{})
+        require(isinstance(changes,dict) and (changes or 'heartbeat_mode' in req) and set(changes)<=set(MODULES)
                 and all(type(v) is bool for v in changes.values()),'请指定需要调整的模块')
         with self.engine.db(True) as db:
             c=self.cfg(db,s)
             require(number(req.get('rev'))==c['rev'],'设置已变化，请刷新后重试',409)
             t=self.time()
-            flags={**c,**changes}
+            mode=req.get('heartbeat_mode',c['heartbeat_mode'])
+            require(mode in ('auto','hourly'),'心跳模式须为 auto 或 hourly')
+            flags={**c,**changes,'heartbeat_mode':mode}
             writer=c['writer']
             if 'agent_id' in req:
                 writer=identifier(req['agent_id'])
@@ -104,12 +132,9 @@ class Modules:
                 row=db.execute("""SELECT agent FROM receipts WHERE space=? AND status='delivered'
                                ORDER BY rowid DESC LIMIT 1""",(s,)).fetchone()
                 writer=row[0] if row else one(db,'SELECT id FROM agents WHERE space=? ORDER BY rowid LIMIT 1',s)['id']
-            due=c['due'] if flags['heartbeat'] else None
-            if flags['heartbeat'] and not due:
-                local=datetime.fromtimestamp(t,ZONE)
-                due=int((local.replace(minute=0,second=0,microsecond=0)+timedelta(hours=1)).timestamp())
             if c['images'] and not flags['images']:
                 db.execute("UPDATE receipts SET report=json_set(report,'$.images_revoked',1) WHERE space=? AND status='pending'",(s,))
+                db.execute('DELETE FROM picture_focus WHERE space=?',(s,))
             if c['drives'] and not flags['drives']:
                 db.execute("UPDATE receipts SET report=json_set(report,'$.drives_enabled',0) WHERE space=? AND status='pending'",(s,))
             state=c['state']
@@ -119,8 +144,10 @@ class Modules:
                 updated=t
             self.interrupt(db,s)
             db.execute("""UPDATE extensions SET images=?,heartbeat=?,drives=?,rev=rev+1,
-                        writer=?,due=?,state=?,updated=? WHERE space=?""",
-                       (flags['images'],flags['heartbeat'],flags['drives'],writer,due,state,updated,s))
+                        writer=?,heartbeat_mode=?,state=?,updated=? WHERE space=?""",
+                       (flags['images'],flags['heartbeat'],flags['drives'],writer,mode,state,updated,s))
+            if c['heartbeat']!=flags['heartbeat'] or self.adaptive(c)!=self.adaptive(flags):
+                self.schedule(db,self.cfg(db,s),t)
             self.engine.bump(db,s,any(bool(flags[k])!=bool(c[k]) for k in ('images','drives')))
             return self.report(db,s)
 
@@ -160,8 +187,10 @@ class Modules:
 
     def delivered(self,db,s,seq,r,req,report):
         c=self.cfg(db,s)
-        if c['images'] and report.get('images_enabled') and not report.get('images_revoked') and req.get('images'):
-            pictures.attach(db,s,seq,r['agent'],req['images'])
+        if c['images'] and report.get('images_enabled') and not report.get('images_revoked'):
+            if req.get('images'):
+                pictures.attach(db,s,seq,r['agent'],req['images'])
+            pictures.remember(db,s,seq,r,report,req.get('images'))
         if c['drives'] and report.get('drives_enabled'):
             self.apply(db,c,self.time(),req,True)
 
@@ -182,8 +211,9 @@ class Modules:
                       WHERE space=? AND status IN ('ready','claimed','sending') AND slot<=?""",(s,t-300))
         c=self.cfg(db,s)
         if not c['heartbeat'] or t<c['due']:return
-        slot=c['due']+3600*((t-c['due'])//3600)
-        db.execute('UPDATE extensions SET due=? WHERE space=?',(slot+3600,s))
+        period=c['interval_minutes']*60
+        slot=c['due']+period*((t-c['due'])//period)
+        self.schedule(db,c,t,slot)
         if t-slot>=300:reason='missed'
         elif self.busy(db,s):reason='busy'
         elif c['last_chat'] is not None and slot-c['last_chat']<300:reason='recent'
@@ -230,4 +260,6 @@ class Modules:
             db.execute('UPDATE beats SET status=? WHERE id=?',(action,key))
             if action in ('quiet','delivered'):
                 self.apply(db,c,t,req,False)
+                if self.adaptive(c) and req.get('drive_feedback'):
+                    self.schedule(db,self.cfg(db,s),t,row['slot'])
             return dict(status=action,duplicate=False)

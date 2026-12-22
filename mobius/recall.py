@@ -11,12 +11,10 @@ from collections import Counter
 from datetime import datetime
 from urllib.parse import urlsplit
 
-from . import intent, luna, triggers
+from . import intent, luna, triggers, references
 from .privacy import local_only
 
-OFF = re.compile(r'只聊本段|只看本轮|不(?:要|用)?(?:回看|翻旧事|查记忆|调记忆|记住|记录|存档|保存)|别(?:翻旧事|记住|记录|保存|查记忆)|仅本次|阅后即焚|不留痕')
-FOLLOW = re.compile(r'^(?:那|然后|后来|它|这个|那个|还有|具体说说|哪一句|原话呢|再想想|什么颜色|在哪里|什么时候|谁送的)')
-CORRECTION = re.compile(r'(?:不是.{0,24}[，,。 ](?:我说的)?是|我说的是|记错了[，,。 ]|改成了?)')
+OFF = re.compile(r'只聊本段|只看本轮|(?:不(?:要|用|许)?|别)(?:回看|翻旧事|(?:查|调|调用|搜|搜索|翻|读)记忆|记住|记录|存档|保存)|仅本次|阅后即焚|不留痕')
 SMALL = re.compile(r'^(?:你好|早上好|晚安|在吗|嗯+|好呀|好|抱抱|哈哈+|谢谢|早安|hi|hello)[呀啊呢！.。?？]*$',re.I)
 FILL = re.compile(r'原话|原文|逐字|再读|重读|再给我看|放在哪儿|放在哪里|放哪|在哪儿|在哪里|我们|你们|记不记得|记得|上次|那个|以前|之前|当时|什么|哪里|怎么|多少|知道|是不是|能不能|来着|第一次|问一下|还记|说过|[呀啊呢吗嘛的了我你是]')
 def words(text):
@@ -102,17 +100,20 @@ class Recall:
             report['ms']=round(1000*(time.monotonic()-start))
             return items,report
         if mode=='off' or OFF.search(q) or local_only(q):return finish([],'off')
+        history=[r for r in history[-6:] if not (OFF.search(r['question']) or local_only(r['question']))]
         prev=history[-1] if history else {}
+        clean,prior,relation=references.resolve(q,history)
+        report['resolution']=relation
         last=prev.get('question','')
         if mode=='auto' and (SMALL.fullmatch(q.strip()) or triggers.explicit_task(q) or
-             triggers.context_enough(last,q) or (triggers.update(q) and not FOLLOW.search(q))):
+                (relation!='correction' and (triggers.context_enough(last,q) or
+                  (triggers.update(q) and not references.FOLLOW.search(q))))):
             return finish([],'context')
         if not docs:return finish([],'empty')
-        clean=CORRECTION.split(q)[-1].strip() or q
-        prior=last[-300:] if (len(clean)<24 and FOLLOW.search(clean) and clean==q) else ''
         lookup=(prior+' '+clean).strip()[:1000]
         if local_only(lookup):return finish([],'off')
-        keys=words(lookup);intent_hint=intent.Intent(q)
+        keys=words(lookup);intent_hint=intent.Intent(lookup)
+        cues=words(prior)
         texts=[x['title']+' '+x['body'][:1800] for x in docs]
         sets=[words(s) for s in texts]
         df=Counter(k for group in sets for k in group)
@@ -134,6 +135,9 @@ class Recall:
             if note['kind']=='turn' and re.search('吗|哪|[?？]',note['title']):score*=.52
             semantic=vec[i]
             relevance=score if semantic is None else .52*score+.48*max(0,semantic)
+            # A matching attribute (such as a colour) alone is weak evidence
+            # when the subject came from a different turn.
+            if cues and not cues.intersection(common):relevance*=.20
             weight=intent_hint.score(note['stamp'],False,note['kind']=='feel')
             ranked.append((relevance+weight,i,score))
         ranked.sort(key=lambda x:(-x[0],x[1]))
@@ -149,6 +153,8 @@ class Recall:
             try:
                 rows=[(docs[i]['stamp'][:19],docs[i]['title'],docs[i]['body'][:1400]) for _,i,_ in pool]
                 context={'user':last[-500:],'assistant':prev.get('answer','')[-700:]} if last else ''
+                if relation=='correction':context=''
+                elif prior:context={'user':prior}
                 body=luna.payload(clean[:1600],rows,context)
                 decision=luna.decide(body,lambda b:self.send(self.luna_url,self.luna_key,b))
                 report['usage']=decision['usage']
@@ -157,6 +163,7 @@ class Recall:
             except (KeyError,TypeError,ValueError,IndexError,ArithmeticError,OSError,http.client.HTTPException):
                 report['degraded'].append('luna')
         if selected is None:
-            eligible=[(v,i) for v,i,lex in pool if (lex>=.15 and v>=.12) or (vec[i] or 0)>=.66]
+            eligible=[(v,i) for v,i,lex in pool if
+                      (lex>=.15 and v>=.12 and (not cues or cues & sets[i])) or (vec[i] or 0)>=.66]
             selected=[i for v,i in eligible if v>=eligible[0][0]*.56][:3]
         return finish([docs[i] for i in selected])
